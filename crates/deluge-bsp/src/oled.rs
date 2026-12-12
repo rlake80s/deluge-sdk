@@ -560,13 +560,12 @@ pub async fn init() {
     log::debug!("oled: dc_high sent");
 
     // ---- 6. Deselect, and wait for the PIC to confirm (byte 249) ----------
-    // Must wait for the echo before the bus guard drops at end of scope: the
-    // anchor we just set (pages 2–7, col 0) is never re-sent — send_frame relies
-    // on the 768-byte auto-wrap returning to it. If we released the bus while the
-    // OLED CS were still asserted, the first CV write would clock a word into the
-    // OLED and shift the column pointer *once* — and since it's never re-anchored,
-    // that shift is baked in for every subsequent frame (a fixed horizontal
-    // offset). Holding the bus until deselect is confirmed prevents it.
+    // Must wait for the echo before the bus guard drops at end of scope: if we
+    // released the bus while the OLED CS were still asserted, the first CV write
+    // would clock a word into the OLED and shift its column pointer. send_frame
+    // re-anchors the window on every frame, which would undo the shift, but the
+    // first frame would still land offset. Holding the bus until deselect is
+    // confirmed prevents it.
     pic::oled_deselect_and_wait().await;
     INITIALISED.store(true, core::sync::atomic::Ordering::Release);
     log::debug!("oled: ready");
@@ -683,14 +682,18 @@ pub unsafe fn draw_blocking(fb: &FrameBuffer) {
 /// Send a full 768-byte frame to the display using DMAC channel 4.
 ///
 /// The SPI CS handshake goes through the PIC:
-/// 1. Send SELECT_OLED to PIC; await the echo confirming CS is asserted.
-/// 2. Copy the frame into the uncached DMA staging buffer.
-/// 3. Configure RSPI0 for 8-bit mode.
-/// 4. Arm and start DMAC ch4 to stream all 768 bytes → RSPI0 SPDR.
-/// 5. Await DMAC completion interrupt (DMAINT4, GIC 45).
-/// 6. Send DESELECT_OLED to PIC; wait 1 ms.
+/// 1. Configure RSPI0 for 8-bit mode.
+/// 2. Send SELECT_OLED to PIC; await the echo confirming CS is asserted.
+/// 3. DC low; re-send the column and page window (columns 0–127, pages
+///    FIRST_PAGE–7); DC high.
+/// 4. Copy the frame into the uncached DMA staging buffer.
+/// 5. Arm and start DMAC ch4 to stream all 768 bytes → RSPI0 SPDR.
+/// 6. Await DMAC completion interrupt (DMAINT4, GIC 45).
+/// 7. Send DESELECT_OLED to PIC; await its echo.
 ///
-/// DC is assumed to already be high (data mode) from init or a previous frame.
+/// Step 3 re-anchors the controller's GDDRAM pointer to the window's start, so
+/// a frame that gains or loses a clock corrupts only itself, not every frame
+/// after it.
 ///
 /// **Must be called inside an Embassy task.**
 #[cfg(target_os = "none")]
@@ -722,6 +725,19 @@ pub async fn send_frame(fb: &FrameBuffer) {
     bus.reconfigure_8bit();
 
     pic::oled_select_and_wait().await;
+
+    // Re-anchor the GDDRAM window (columns 0–127, pages FIRST_PAGE–7) on every frame, in command
+    // mode, instead of relying on the 768-byte auto-wrap to return the pointer to it. One stray
+    // or lost clock otherwise shifts this frame and every frame after it; re-anchoring confines
+    // the damage to the frame it happens in. Same bytes as draw_blocking's reset.
+    pic::oled_dc_low().await;
+    embassy_time::Timer::after_millis(1).await;
+    for &b in &[0x21u8, 0x00, 0x7F, 0x22, FIRST_PAGE, 7] {
+        bus.send8(b);
+    }
+    bus.wait_end();
+    pic::oled_dc_high().await;
+    embassy_time::Timer::after_millis(1).await;
 
     unsafe {
         // Copy frame into the uncached staging buffer so DMAC sees fresh data.
